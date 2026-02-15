@@ -1,6 +1,6 @@
 """Camera management API endpoints."""
 from fastapi import APIRouter, HTTPException, status, Depends
-from typing import List
+from typing import List, Optional
 from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.schemas.camera import (
@@ -10,7 +10,14 @@ from app.schemas.camera import (
 )
 from app.db.models.camera import CameraStatus
 from app.db.session import get_db
-from app.repositories.camera_repo import CameraRepository
+from app.storage.manager import check_database_availability, get_storage_mode
+from app.api.helpers import (
+    create_camera_in_storage,
+    get_all_cameras_from_storage,
+    get_or_create_camera_from_storage,
+    update_camera_in_storage,
+    camera_dict_to_response
+)
 from app.services.media_service import media_service
 from app.websocket.manager import websocket_manager
 from app.core.events import Event, EventType, create_event
@@ -18,54 +25,55 @@ from app.core.events import Event, EventType, create_event
 router = APIRouter(prefix="/cameras", tags=["cameras"])
 
 
+async def get_db_optional() -> Optional[AsyncSession]:
+    """Get database session if available, otherwise None."""
+    try:
+        if await check_database_availability():
+            async for session in get_db():
+                return session
+    except Exception:
+        pass
+    return None
+
+
 @router.post("/register", response_model=CameraResponse, status_code=status.HTTP_201_CREATED)
 async def register_camera(
-    camera_data: CameraCreate,
-    db: AsyncSession = Depends(get_db)
+    camera_data: CameraCreate
 ) -> CameraResponse:
     """
     Register a new camera.
     
     Args:
         camera_data: Camera registration data
-        db: Database session
         
     Returns:
         Registered camera information
     """
-    camera = await CameraRepository.create(
-        session=db,
+    db = await get_db_optional()
+    
+    camera_dict = await create_camera_in_storage(
         name=camera_data.name,
         rtsp_url=camera_data.rtsp_url,
         location=camera_data.location,
         description=camera_data.description,
-        status=CameraStatus.OFFLINE
+        status=CameraStatus.OFFLINE,
+        db=db
     )
     
     # Broadcast camera online event
     event = create_event(
         EventType.CAMERA_ONLINE,
-        {"camera_id": str(camera.id), "name": camera.name}
+        {"camera_id": str(camera_dict["id"]), "name": camera_dict["name"]}
     )
     await websocket_manager.broadcast_event(event)
     
-    return CameraResponse(
-        id=str(camera.id),
-        name=camera.name,
-        rtsp_url=camera.rtsp_url,
-        location=camera.location,
-        description=camera.description,
-        status=camera.status,
-        created_at=camera.created_at,
-        updated_at=camera.updated_at
-    )
+    return camera_dict_to_response(camera_dict)
 
 
 @router.get("", response_model=List[CameraResponse])
 async def list_cameras(
     skip: int = 0,
-    limit: int = 100,
-    db: AsyncSession = Depends(get_db)
+    limit: int = 100
 ) -> List[CameraResponse]:
     """
     List all registered cameras.
@@ -73,38 +81,24 @@ async def list_cameras(
     Args:
         skip: Number of records to skip
         limit: Maximum number of records to return
-        db: Database session
         
     Returns:
         List of cameras
     """
-    cameras = await CameraRepository.get_all(session=db, skip=skip, limit=limit)
-    return [
-        CameraResponse(
-            id=str(cam.id),
-            name=cam.name,
-            rtsp_url=cam.rtsp_url,
-            location=cam.location,
-            description=cam.description,
-            status=cam.status,
-            created_at=cam.created_at,
-            updated_at=cam.updated_at
-        )
-        for cam in cameras
-    ]
+    db = await get_db_optional()
+    cameras = await get_all_cameras_from_storage(skip=skip, limit=limit, db=db)
+    return [camera_dict_to_response(cam) for cam in cameras]
 
 
 @router.get("/{camera_id}", response_model=CameraResponse)
 async def get_camera(
-    camera_id: str,
-    db: AsyncSession = Depends(get_db)
+    camera_id: str
 ) -> CameraResponse:
     """
     Get camera by ID.
     
     Args:
         camera_id: Camera identifier
-        db: Database session
         
     Returns:
         Camera information
@@ -120,37 +114,27 @@ async def get_camera(
             detail="Invalid camera ID format"
         )
     
-    camera = await CameraRepository.get_by_id(session=db, camera_id=camera_uuid)
+    db = await get_db_optional()
+    camera_dict = await get_or_create_camera_from_storage(camera_id=camera_uuid, db=db)
     
-    if not camera:
+    if not camera_dict:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Camera {camera_id} not found"
         )
     
-    return CameraResponse(
-        id=str(camera.id),
-        name=camera.name,
-        rtsp_url=camera.rtsp_url,
-        location=camera.location,
-        description=camera.description,
-        status=camera.status,
-        created_at=camera.created_at,
-        updated_at=camera.updated_at
-    )
+    return camera_dict_to_response(camera_dict)
 
 
 @router.post("/{camera_id}/start", response_model=CameraResponse)
 async def start_camera(
-    camera_id: str,
-    db: AsyncSession = Depends(get_db)
+    camera_id: str
 ) -> CameraResponse:
     """
     Start camera streaming.
     
     Args:
         camera_id: Camera identifier
-        db: Database session
         
     Returns:
         Updated camera information
@@ -166,81 +150,61 @@ async def start_camera(
             detail="Invalid camera ID format"
         )
     
-    camera = await CameraRepository.get_by_id(session=db, camera_id=camera_uuid)
+    db = await get_db_optional()
+    camera_dict = await get_or_create_camera_from_storage(camera_id=camera_uuid, db=db)
     
-    if not camera:
+    if not camera_dict:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Camera {camera_id} not found"
         )
     
     # Check if already streaming
-    if camera.status == CameraStatus.STREAMING:
-        return CameraResponse(
-            id=str(camera.id),
-            name=camera.name,
-            rtsp_url=camera.rtsp_url,
-            location=camera.location,
-            description=camera.description,
-            status=camera.status,
-            created_at=camera.created_at,
-            updated_at=camera.updated_at
-        )
+    if camera_dict["status"] == CameraStatus.STREAMING:
+        return camera_dict_to_response(camera_dict)
     
     # Start RTSP ingestion via media server
-    # TODO: Get or create stream for this camera
     success = await media_service.start_rtsp_ingest(
-        stream_id=str(camera.id),
-        rtsp_url=camera.rtsp_url
+        stream_id=str(camera_dict["id"]),
+        rtsp_url=camera_dict["rtsp_url"]
     )
     
     if not success:
-        camera = await CameraRepository.update(
-            session=db,
+        camera_dict = await update_camera_in_storage(
             camera_id=camera_uuid,
-            status=CameraStatus.ERROR
+            status=CameraStatus.ERROR,
+            db=db
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to start camera streaming"
         )
     
-    camera = await CameraRepository.update(
-        session=db,
+    camera_dict = await update_camera_in_storage(
         camera_id=camera_uuid,
-        status=CameraStatus.STREAMING
+        status=CameraStatus.STREAMING,
+        db=db
     )
     
     # Broadcast stream started event
     event = create_event(
         EventType.STREAM_STARTED,
-        {"camera_id": camera_id, "stream_id": str(camera.id)}
+        {"camera_id": camera_id, "stream_id": str(camera_dict["id"])}
     )
     await websocket_manager.broadcast_event(event)
     
-    return CameraResponse(
-        id=str(camera.id),
-        name=camera.name,
-        rtsp_url=camera.rtsp_url,
-        location=camera.location,
-        description=camera.description,
-        status=camera.status,
-        created_at=camera.created_at,
-        updated_at=camera.updated_at
-    )
+    return camera_dict_to_response(camera_dict)
 
 
 @router.post("/{camera_id}/stop", response_model=CameraResponse)
 async def stop_camera(
-    camera_id: str,
-    db: AsyncSession = Depends(get_db)
+    camera_id: str
 ) -> CameraResponse:
     """
     Stop camera streaming.
     
     Args:
         camera_id: Camera identifier
-        db: Database session
         
     Returns:
         Updated camera information
@@ -256,9 +220,10 @@ async def stop_camera(
             detail="Invalid camera ID format"
         )
     
-    camera = await CameraRepository.get_by_id(session=db, camera_id=camera_uuid)
+    db = await get_db_optional()
+    camera_dict = await get_or_create_camera_from_storage(camera_id=camera_uuid, db=db)
     
-    if not camera:
+    if not camera_dict:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Camera {camera_id} not found"
@@ -266,36 +231,44 @@ async def stop_camera(
     
     # Stop RTSP ingestion via media server
     success = await media_service.stop_rtsp_ingest(
-        stream_id=str(camera.id)
+        stream_id=str(camera_dict["id"])
     )
     
     if success:
-        camera = await CameraRepository.update(
-            session=db,
+        camera_dict = await update_camera_in_storage(
             camera_id=camera_uuid,
-            status=CameraStatus.ONLINE
+            status=CameraStatus.ONLINE,
+            db=db
         )
     else:
-        camera = await CameraRepository.update(
-            session=db,
+        camera_dict = await update_camera_in_storage(
             camera_id=camera_uuid,
-            status=CameraStatus.ERROR
+            status=CameraStatus.ERROR,
+            db=db
         )
     
     # Broadcast stream stopped event
     event = create_event(
         EventType.STREAM_STOPPED,
-        {"camera_id": camera_id, "stream_id": str(camera.id)}
+        {"camera_id": camera_id, "stream_id": str(camera_dict["id"])}
     )
     await websocket_manager.broadcast_event(event)
     
-    return CameraResponse(
-        id=str(camera.id),
-        name=camera.name,
-        rtsp_url=camera.rtsp_url,
-        location=camera.location,
-        description=camera.description,
-        status=camera.status,
-        created_at=camera.created_at,
-        updated_at=camera.updated_at
-    )
+    return camera_dict_to_response(camera_dict)
+
+
+@router.get("/info/storage-mode")
+async def get_storage_info() -> dict:
+    """
+    Get current storage mode information.
+    
+    Returns:
+        Storage mode and availability
+    """
+    mode = get_storage_mode()
+    db_available = await check_database_availability()
+    return {
+        "storage_mode": mode,
+        "database_available": db_available,
+        "use_database": await check_database_availability()
+    }

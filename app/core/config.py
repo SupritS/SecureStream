@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     db_name: str = "securestream"
     db_user: str = "postgres"
     db_password: str = "postgres"
+    use_database: bool = True  # Set to False to use in-memory storage
     
     @property
     def database_url(self) -> str:

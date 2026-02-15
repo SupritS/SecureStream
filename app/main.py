@@ -4,6 +4,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import settings
 from app.api import auth, cameras, streams
 from app.websocket.manager import websocket_manager
+from app.storage.manager import check_database_availability, get_storage_mode
+import logging
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 # Create FastAPI application
 app = FastAPI(
@@ -35,11 +40,27 @@ async def health_check() -> dict:
     Returns:
         Health status
     """
+    db_available = await check_database_availability()
     return {
         "status": "healthy",
         "service": settings.app_name,
-        "version": settings.app_version
+        "version": settings.app_version,
+        "storage_mode": get_storage_mode(),
+        "database_available": db_available
     }
+
+
+@app.on_event("startup")
+async def startup_event():
+    """Initialize on startup."""
+    logger.info(f"Starting {settings.app_name} v{settings.app_version}")
+    db_available = await check_database_availability()
+    mode = get_storage_mode()
+    logger.info(f"Storage mode: {mode}")
+    if not db_available:
+        logger.warning("Database not available - using in-memory storage")
+    else:
+        logger.info("Database connection established")
 
 
 @app.websocket("/ws/events")

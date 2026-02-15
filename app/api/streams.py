@@ -1,8 +1,7 @@
 """Streaming and WebRTC signaling API endpoints."""
-from fastapi import APIRouter, HTTPException, status, Depends
+from fastapi import APIRouter, HTTPException, status
 from uuid import UUID
 import uuid
-from sqlalchemy.ext.asyncio import AsyncSession
 from app.schemas.stream import (
     StreamCreate,
     StreamResponse,
@@ -12,9 +11,15 @@ from app.schemas.stream import (
     StreamSessionCreate,
     StreamSessionResponse
 )
-from app.db.session import get_db
-from app.repositories.camera_repo import CameraRepository
-from app.repositories.stream_repo import StreamRepository, StreamSessionRepository
+from app.api.cameras import get_db_optional
+from app.api.helpers import (
+    get_or_create_camera_from_storage,
+    get_stream_from_storage,
+    create_stream_in_storage,
+    update_stream_live_status_in_storage,
+    create_stream_session_in_storage,
+    end_stream_session_in_storage
+)
 from app.services.media_service import media_service
 from app.services.signaling_service import signaling_service
 from app.websocket.manager import websocket_manager
@@ -25,15 +30,13 @@ router = APIRouter(prefix="/streams", tags=["streams"])
 
 @router.post("/create", response_model=StreamResponse, status_code=status.HTTP_201_CREATED)
 async def create_stream(
-    stream_data: StreamCreate,
-    db: AsyncSession = Depends(get_db)
+    stream_data: StreamCreate
 ) -> StreamResponse:
     """
     Create a new stream for a camera.
     
     Args:
         stream_data: Stream creation data
-        db: Database session
         
     Returns:
         Created stream information
@@ -49,9 +52,11 @@ async def create_stream(
             detail="Invalid camera ID format"
         )
     
+    db = await get_db_optional()
+    
     # Verify camera exists
-    camera = await CameraRepository.get_by_id(session=db, camera_id=camera_uuid)
-    if not camera:
+    camera_dict = await get_or_create_camera_from_storage(camera_id=camera_uuid, db=db)
+    if not camera_dict:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Camera {stream_data.camera_id} not found"
@@ -60,39 +65,38 @@ async def create_stream(
     # Generate unique stream key
     stream_key = f"stream_{uuid.uuid4().hex[:16]}"
     
-    # Create stream in database
-    stream = await StreamRepository.create(
-        session=db,
+    # Create stream in storage
+    stream_dict = await create_stream_in_storage(
         camera_id=camera_uuid,
-        stream_key=stream_key
+        stream_key=stream_key,
+        db=db
     )
     
     # Create stream in media server
-    media_stream = await media_service.create_stream(
-        camera_id=str(camera.id),
-        rtsp_url=camera.rtsp_url
+    await media_service.create_stream(
+        camera_id=str(camera_dict["id"]),
+        rtsp_url=camera_dict["rtsp_url"]
     )
     
     # Create signaling session
     await signaling_service.create_signaling_session(
-        str(stream.id),
-        str(camera.id)
+        str(stream_dict["id"]),
+        str(camera_dict["id"])
     )
     
     return StreamResponse(
-        id=str(stream.id),
-        camera_id=str(stream.camera_id),
-        stream_key=stream.stream_key,
-        is_live=stream.is_live,
-        created_at=stream.created_at
+        id=str(stream_dict["id"]),
+        camera_id=str(stream_dict["camera_id"]),
+        stream_key=stream_dict["stream_key"],
+        is_live=stream_dict["is_live"],
+        created_at=stream_dict["created_at"]
     )
 
 
 @router.post("/{stream_id}/offer", response_model=WebRTCAnswer)
 async def handle_offer(
     stream_id: str,
-    offer_data: WebRTCOffer,
-    db: AsyncSession = Depends(get_db)
+    offer_data: WebRTCOffer
 ) -> WebRTCAnswer:
     """
     Handle WebRTC offer and return answer.
@@ -100,7 +104,6 @@ async def handle_offer(
     Args:
         stream_id: Stream identifier
         offer_data: WebRTC offer
-        db: Database session
         
     Returns:
         WebRTC answer
@@ -116,9 +119,10 @@ async def handle_offer(
             detail="Invalid stream ID format"
         )
     
-    stream = await StreamRepository.get_by_id(session=db, stream_id=stream_uuid)
+    db = await get_db_optional()
+    stream_dict = await get_stream_from_storage(stream_id=stream_uuid, db=db)
     
-    if not stream:
+    if not stream_dict:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Stream {stream_id} not found"
@@ -134,10 +138,10 @@ async def handle_offer(
         )
     
     # Update stream live status
-    await StreamRepository.update_live_status(
-        session=db,
+    await update_stream_live_status_in_storage(
         stream_id=stream_uuid,
-        is_live=True
+        is_live=True,
+        db=db
     )
     
     return WebRTCAnswer(answer=answer)
@@ -146,8 +150,7 @@ async def handle_offer(
 @router.post("/{stream_id}/answer")
 async def handle_answer(
     stream_id: str,
-    answer_data: WebRTCAnswer,
-    db: AsyncSession = Depends(get_db)
+    answer_data: WebRTCAnswer
 ) -> dict:
     """
     Handle WebRTC answer.
@@ -155,7 +158,6 @@ async def handle_answer(
     Args:
         stream_id: Stream identifier
         answer_data: WebRTC answer
-        db: Database session
         
     Returns:
         Success confirmation
@@ -171,9 +173,10 @@ async def handle_answer(
             detail="Invalid stream ID format"
         )
     
-    stream = await StreamRepository.get_by_id(session=db, stream_id=stream_uuid)
+    db = await get_db_optional()
+    stream_dict = await get_stream_from_storage(stream_id=stream_uuid, db=db)
     
-    if not stream:
+    if not stream_dict:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Stream {stream_id} not found"
@@ -194,8 +197,7 @@ async def handle_answer(
 @router.post("/{stream_id}/ice")
 async def handle_ice_candidate(
     stream_id: str,
-    candidate_data: ICECandidate,
-    db: AsyncSession = Depends(get_db)
+    candidate_data: ICECandidate
 ) -> dict:
     """
     Handle ICE candidate.
@@ -203,7 +205,6 @@ async def handle_ice_candidate(
     Args:
         stream_id: Stream identifier
         candidate_data: ICE candidate
-        db: Database session
         
     Returns:
         Success confirmation
@@ -219,9 +220,10 @@ async def handle_ice_candidate(
             detail="Invalid stream ID format"
         )
     
-    stream = await StreamRepository.get_by_id(session=db, stream_id=stream_uuid)
+    db = await get_db_optional()
+    stream_dict = await get_stream_from_storage(stream_id=stream_uuid, db=db)
     
-    if not stream:
+    if not stream_dict:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Stream {stream_id} not found"
@@ -244,15 +246,13 @@ async def handle_ice_candidate(
 
 @router.post("/sessions", response_model=StreamSessionResponse, status_code=status.HTTP_201_CREATED)
 async def create_stream_session(
-    session_data: StreamSessionCreate,
-    db: AsyncSession = Depends(get_db)
+    session_data: StreamSessionCreate
 ) -> StreamSessionResponse:
     """
     Create a new stream session to track viewer connection.
     
     Args:
         session_data: Stream session creation data
-        db: Database session
         
     Returns:
         Created stream session
@@ -269,9 +269,11 @@ async def create_stream_session(
             detail="Invalid ID format"
         )
     
+    db = await get_db_optional()
+    
     # Verify stream exists
-    stream = await StreamRepository.get_by_id(session=db, stream_id=stream_uuid)
-    if not stream:
+    stream_dict = await get_stream_from_storage(stream_id=stream_uuid, db=db)
+    if not stream_dict:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Stream {session_data.stream_id} not found"
@@ -280,32 +282,30 @@ async def create_stream_session(
     # TODO: Verify viewer exists if viewer_id is provided
     # TODO: Add authentication/authorization checks
     
-    stream_session = await StreamSessionRepository.create(
-        session=db,
+    session_dict = await create_stream_session_in_storage(
         stream_id=stream_uuid,
-        viewer_id=viewer_uuid
+        viewer_id=viewer_uuid,
+        db=db
     )
     
     return StreamSessionResponse(
-        id=str(stream_session.id),
-        stream_id=str(stream_session.stream_id),
-        viewer_id=str(stream_session.viewer_id) if stream_session.viewer_id else None,
-        started_at=stream_session.started_at,
-        ended_at=stream_session.ended_at
+        id=str(session_dict["id"]),
+        stream_id=str(session_dict["stream_id"]),
+        viewer_id=str(session_dict["viewer_id"]) if session_dict["viewer_id"] else None,
+        started_at=session_dict["started_at"],
+        ended_at=session_dict["ended_at"]
     )
 
 
 @router.post("/sessions/{session_id}/end", response_model=StreamSessionResponse)
 async def end_stream_session(
-    session_id: str,
-    db: AsyncSession = Depends(get_db)
+    session_id: str
 ) -> StreamSessionResponse:
     """
     End a stream session.
     
     Args:
         session_id: Stream session identifier
-        db: Database session
         
     Returns:
         Updated stream session
@@ -321,21 +321,22 @@ async def end_stream_session(
             detail="Invalid session ID format"
         )
     
-    stream_session = await StreamSessionRepository.end_session(
-        session=db,
-        session_id=session_uuid
+    db = await get_db_optional()
+    session_dict = await end_stream_session_in_storage(
+        session_id=session_uuid,
+        db=db
     )
     
-    if not stream_session:
+    if not session_dict:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Stream session {session_id} not found"
         )
     
     return StreamSessionResponse(
-        id=str(stream_session.id),
-        stream_id=str(stream_session.stream_id),
-        viewer_id=str(stream_session.viewer_id) if stream_session.viewer_id else None,
-        started_at=stream_session.started_at,
-        ended_at=stream_session.ended_at
+        id=str(session_dict["id"]),
+        stream_id=str(session_dict["stream_id"]),
+        viewer_id=str(session_dict["viewer_id"]) if session_dict["viewer_id"] else None,
+        started_at=session_dict["started_at"],
+        ended_at=session_dict["ended_at"]
     )
