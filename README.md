@@ -57,7 +57,9 @@ alembic/                    # Database migrations
 
 ## Quick Start
 
-For a fast setup guide, see [QUICKSTART.md](QUICKSTART.md)
+- **New to SecureStream?** Start with [SETUP_GUIDE.md](SETUP_GUIDE.md) - Complete step-by-step setup
+- **Quick reference?** See [QUICKSTART.md](QUICKSTART.md) - Fast commands
+- **Running without database?** See [NO_DB_SETUP.md](NO_DB_SETUP.md) - In-memory storage guide
 
 ## Installation
 
